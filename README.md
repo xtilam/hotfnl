@@ -80,6 +80,7 @@ prod = ["hotfnl/prod"]
 | Command                            | Mode  | Effect                                        |
 |------------------------------------|-------|-----------------------------------------------|
 | `cargo run`                        | Dev   | Hot-reload enabled (default features).         |
+| `NO_HOT=1 cargo run`               | Dev   | Run the app once and exit with its exit code; no watching or restarts. |
 | `cargo build --release -F prod`    | Prod  | All proc macros become no-ops, zero runtime overhead. |
 
 ## How it works
@@ -111,6 +112,14 @@ Three build targets are produced:
 
 After the initial build, the process `exec`s itself into the wrapper, which in turn spawns
 the app binary.
+
+### Skipping hot reload (`NO_HOT`)
+
+Set `NO_HOT` (any value) to turn the wrapper into a one-shot launcher: it does not start
+the watcher/rebuild loop, runs the app binary exactly once, and then exits with that
+process's exit code. If the app is killed by a signal the wrapper exits with `128 +
+signal`, matching normal shell behavior. This is useful for CI or for running the app like
+a plain binary without leaving a supervisor alive.
 
 ### Runtime phase
 
