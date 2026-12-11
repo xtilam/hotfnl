@@ -29,6 +29,9 @@ pub struct HotProject {
   pub src_path: PathBuf,
   /// The workspace root directory.
   pub workspace_dir: PathBuf,
+  /// Cargo target directory root, resolved at compile time.
+  #[serde(default)]
+  pub target_dir: PathBuf,
   /// Path to the user's application binary.
   pub bin_path: PathBuf,
   /// Whether the user's crate is part of a Cargo workspace.
@@ -45,24 +48,31 @@ pub struct HotProjectStoreData {
 }
 
 impl HotProject {
-  /// Computes the project layout from the crate root and source path.
-  pub fn config(&mut self, root_dir: String, src_path: String) {
-    let root_dir = PathBuf::from(root_dir);
+  /// Computes the project layout from the crate root, source path, workspace root, and
+  /// Cargo target directory resolved by the proc macro at compile time.
+  pub fn config(
+    &mut self,
+    root_dir: String,
+    src_path: String,
+    workspace_dir: String,
+    target_dir: String,
+  ) {
     let mut bin_path = std::env::current_exe().expect("No current exe path");
     let mut name = bin_name(&bin_path);
     if name.starts_with("hotfnl_") {
       name = name.strip_prefix("hotfnl_").unwrap().to_string();
       bin_path = bin_path.parent().unwrap().join(name.clone());
     }
-    self.workspace_dir = bin_path.as_path().ancestors().nth(3).unwrap().to_path_buf();
-    self.root_dir = root_dir.clone();
-    self.hot_dir = bin_path
-      .parent()
-      .unwrap()
-      .parent()
-      .unwrap()
-      .join(format!("hotfnl/{}", name));
-    self.src_path = self.workspace_dir.join(src_path);
+    self.root_dir = PathBuf::from(root_dir);
+    self.workspace_dir = PathBuf::from(workspace_dir);
+    self.target_dir = PathBuf::from(target_dir);
+    self.hot_dir = self.target_dir.join(format!("hotfnl/{}", name));
+    let src_path = PathBuf::from(src_path);
+    self.src_path = if src_path.is_absolute() {
+      src_path
+    } else {
+      self.workspace_dir.join(src_path)
+    };
     self.bin_path = bin_path;
     self.is_workspace = self.root_dir != self.workspace_dir;
   }
@@ -79,6 +89,8 @@ impl HotProject {
       t.remove("lib");
       t.remove("bin");
       if let Some(v) = t.get_mut("package").and_then(|v| v.as_table_mut()) {
+        // The original `default-run` target no longer exists in the hot project.
+        v.remove("default-run");
         let name = v.get("name");
         v.insert(
           "name".into(),
@@ -153,9 +165,7 @@ impl HotProject {
         item.1.get_mut("path").and_then(|v| {
           v.is_str().then(|| {
             *v = toml::Value::String(
-              clean_path(self
-                .root_dir
-                .join(v.as_str().unwrap()).as_path())
+              clean_path(self.root_dir.join(v.as_str().unwrap()).as_path())
                 .to_string_lossy()
                 .to_string(),
             )
@@ -189,6 +199,10 @@ impl HotProject {
     let build_rs_path = self.root_dir.join("build.rs");
 
     if let Some(t) = cargo.as_table_mut() {
+      if let Some(v) = t.get_mut("package").and_then(|v| v.as_table_mut()) {
+        // The original `default-run` target is replaced by the generated hot targets.
+        v.remove("default-run");
+      }
       let src_path = self.src_path.to_string_lossy();
       let lib = {
         let mut lib = Map::new();
@@ -257,7 +271,7 @@ impl HotProject {
       &files::workspace::cargo_config_file(self),
       format!(
         "[build]\ntarget-dir = \"{}\"",
-        files::target_dir(self).parent().unwrap().to_string_lossy()
+        self.target_dir.to_string_lossy()
       )
       .as_str(),
     )?;
@@ -315,7 +329,7 @@ impl HotProject {
   /// Builds a `Command` that runs the hot application binary directly.
   pub fn bin_target_command(&self) -> Command {
     let mut command = Command::new(files::hotbin::out_path(self));
-    command.current_dir(files::target_dir(self));
+    command.current_dir(files::profile_dir(self));
     command
   }
 
@@ -386,6 +400,7 @@ impl HotProjectWatcherConfig {
         .join(path)
         .as_path(),
     );
+
     HotLib::get_instance_mut().watch_src.insert(path, recursive);
     self
   }

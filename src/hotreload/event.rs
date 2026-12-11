@@ -1,28 +1,24 @@
+use std::sync::{Arc, RwLock};
+
 use crate::{HotLib, hotreload::macro_utils::make_fn};
 make_fn!(OnHotLibEvent: Fn(HotLibEvents));
 
 #[derive(Default)]
 pub struct HotLibEvent {
-  events: Vec<Box<dyn OnHotLibEvent>>,
+  events: Vec<Arc<dyn OnHotLibEvent>>,
 }
 
 impl HotLibEvent {
   pub fn push(&mut self, callback: impl OnHotLibEvent) -> usize {
-    self.events.push(Box::new(callback));
-    let usize_ptr = self.events.last().unwrap();
-    usize_ptr as *const _ as *const () as usize
+    let callback: Arc<dyn OnHotLibEvent> = Arc::new(callback);
+    let ptr = Arc::as_ptr(&callback) as *const () as usize;
+    self.events.push(callback);
+    ptr
   }
   pub fn remove(&mut self, ptr: usize) {
-    self.events.retain(|cb| {
-      let ptr_cb = cb as *const _ as *const () as usize;
-      // println!("Current callback ptr 2: {:?}", (ptr_cb, ptr));
-      ptr_cb != ptr
-    });
-  }
-  pub fn trigger(&self, event_type: HotLibEvents) {
-    for callback in &self.events {
-      callback(event_type.clone());
-    }
+    self
+      .events
+      .retain(|cb| Arc::as_ptr(cb) as *const () as usize != ptr);
   }
   pub fn global(callback: impl OnHotLibEvent) {
     HotLib::get_instance().event.write().unwrap().push(callback);
@@ -32,6 +28,22 @@ impl HotLibEvent {
   }
 }
 
+/// Runs the registered callbacks for `event_type`.
+///
+/// The registry lock is released before any callback runs: callbacks execute on the
+/// smol worker threads and may register or drop a [`HotLibEventLocal`], which needs the
+/// write lock.
+pub fn trigger(events: &Arc<RwLock<HotLibEvent>>, event_type: HotLibEvents) {
+  let callbacks: Vec<Arc<dyn OnHotLibEvent>> = {
+    let events = events.read().unwrap();
+    events.events.clone()
+  };
+  for callback in callbacks {
+    callback(event_type.clone());
+  }
+}
+
+#[derive(Debug)]
 pub struct HotLibEventLocal(usize);
 
 impl HotLibEventLocal {
@@ -66,7 +78,6 @@ pub enum HotLibEvents {
   BuildSuccess,
   BuildFailed,
 }
-
 
 #[allow(clippy::derivable_impls)]
 impl Default for HotLibEvents {

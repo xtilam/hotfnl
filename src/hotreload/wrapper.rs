@@ -2,22 +2,23 @@
 //!
 //! The generated wrapper binary drives the hot-reload loop: it runs the app, watches
 //! source files, triggers rebuilds, and snapshots updated libraries.
+//!
+//! Everything runs asynchronously on a local smol executor bound to the wrapper's main
+//! thread. In particular the async-process driver is a task on that executor, so
+//! `smol::process` does not spawn its own reaper thread.
 
 use crate::hotreload::{
   file_watcher::FileWatcher,
   files,
   hotproject::{HotProject, HotProjectState, HotProjectStoreData},
-  macro_utils::bselect,
 };
 
 use postcard::to_allocvec;
+use smol::net::unix::UnixDatagram;
+use smol::process::{Child, Stdio};
 use std::io::Error;
-use std::{
-  os::unix::net::UnixDatagram,
-  path::PathBuf,
-  process::{Child, Stdio},
-  time::Duration,
-};
+use std::path::PathBuf;
+use std::time::Duration;
 
 pub fn app(data_path: &str) {
   let server = HotProjectServer::new(data_path).unwrap();
@@ -50,12 +51,23 @@ impl HotProjectServer {
       sock_path: sock_path.to_string_lossy().to_string(),
     })
   }
-  fn send_state(&self, state: HotProjectState) -> Option<()> {
+  async fn send_state(&self, state: HotProjectState) -> Option<()> {
     let data = to_allocvec(&state).ok()?;
-    self.fd.send_to(data.as_slice(), &self.sock_path).ok()?;
+    self
+      .fd
+      .send_to(data.as_slice(), &self.sock_path)
+      .await
+      .ok()?;
     Some(())
   }
-  fn run(mut self) -> Result<(), Error> {
+  pub fn run(mut self) -> Result<(), Error> {
+    let ex = smol::Executor::new();
+    ex.spawn(smol::process::driver()).detach();
+    smol::block_on(ex.run(self.run_async()))
+  }
+  async fn run_async(&mut self) -> Result<(), Error> {
+    // The watchers own the OS notification handles. They must stay alive for as long as
+    // the loop runs, otherwise watching silently stops.
     let (_, src_change_rx) = self.watch_src.new_channel();
     self.watch_src.run();
     println!(
@@ -93,27 +105,46 @@ impl HotProjectServer {
     let (_, cargo_watch_rx) = cargo_watcher.new_channel();
     cargo_watcher.run();
 
+    enum LoopEvent {
+      Cargo(notify::Event),
+      Src(notify::Event),
+      Tick,
+    }
+
+    // `cargo_watcher` lives for the whole loop: dropping it stops watching Cargo files.
     loop {
       use HotProjectState::*;
-      bselect!(
-        [recv(cargo_watch_rx), |evt| {
-          if let Ok(evt) = evt
-            && evt.kind.is_modify()
-          {
+      let next = smol::future::race(
+        smol::future::race(
+          async { cargo_watch_rx.recv().await.map(LoopEvent::Cargo) },
+          async { src_change_rx.recv().await.map(LoopEvent::Src) },
+        ),
+        async {
+          smol::Timer::after(Duration::from_millis(100)).await;
+          Ok(LoopEvent::Tick)
+        },
+      )
+      .await;
+      let Ok(next) = next else {
+        return Err(Error::other("hot-reload watch channel closed"));
+      };
+
+      match next {
+        LoopEvent::Cargo(evt) => {
+          if evt.kind.is_modify() {
             if let Some(mut child) = rebuild_task.take() {
               child.kill().ok();
-              child.wait().ok();
+              child.status().await.ok();
             };
             if let Some(mut child) = app_task.take() {
               child.kill().ok();
-              child.wait().ok();
+              child.status().await.ok();
             };
             return Err(Error::other(format!("{:?} changed", evt.paths)));
           };
-        }],
-        [recv(src_change_rx), |evt| {
+        }
+        LoopEvent::Src(evt) => {
           if !is_src_changed
-            && let Ok(evt) = evt
             && evt.kind.is_modify()
             && evt
               .paths
@@ -121,44 +152,45 @@ impl HotProjectServer {
               .find(|p| p.extension().is_some_and(|ext| ext == "rs"))
               .is_some()
           {
-            self.send_state(SourceChanged);
+            self.send_state(SourceChanged).await;
             is_src_changed = true;
           };
-        }],
-        [default(Duration::from_millis(100)), {
+        }
+        LoopEvent::Tick => {
           if is_src_changed {
             if let Some(mut child) = rebuild_task.take() {
               child.kill().ok();
-              child.wait().ok();
+              child.status().await.ok();
               continue;
             };
-            self.send_state(Rebuilding);
-            rebuild_task = self
-              .project
-              .rebuild_command()
-              .stdout(Stdio::null())
-              .stderr(Stdio::null())
-              .spawn()
-              .ok();
+            self.send_state(Rebuilding).await;
+            rebuild_task = {
+              let mut command: smol::process::Command = self.project.rebuild_command().into();
+              command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+            };
             is_src_changed = false;
             continue;
           };
 
           if let Some(child) = rebuild_task.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = child.try_status() {
               if status.success()
                 && let Some(version) = self.project.clone_lib()
               {
                 restart_count = if let Some(task) = app_task.as_mut()
-                  && let Ok(None) = task.try_wait()
+                  && let Ok(None) = task.try_status()
                 {
                   1
                 } else {
                   2
                 };
-                self.send_state(BuildSuccess(version));
+                self.send_state(BuildSuccess(version)).await;
               } else {
-                self.send_state(BuildFailed);
+                self.send_state(BuildFailed).await;
               }
               rebuild_task.take();
             }
@@ -167,16 +199,15 @@ impl HotProjectServer {
 
           match app_task.as_mut() {
             Some(child) => {
-              if let Ok(Some(_)) = child.try_wait() {
+              if let Ok(Some(_)) = child.try_status() {
                 app_task.take();
               }
             }
             None => {
               if restart_count > 0 {
                 restart_count -= 1;
-                app_task = self
-                  .project
-                  .bin_target_command()
+                let mut command: smol::process::Command = self.project.bin_target_command().into();
+                app_task = command
                   .stdin(Stdio::inherit())
                   .stdout(Stdio::inherit())
                   .stderr(Stdio::inherit())
@@ -185,8 +216,8 @@ impl HotProjectServer {
               }
             }
           }
-        }]
-      );
+        }
+      }
     }
   }
 }

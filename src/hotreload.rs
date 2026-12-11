@@ -12,6 +12,7 @@ mod hotfn;
 mod hotlib;
 mod hotproject;
 mod macro_utils;
+mod runtime;
 mod wrapper;
 
 pub use event::{HotLibEvent, HotLibEventLocal, HotLibEvents};
@@ -42,9 +43,19 @@ pub fn boot(
   layouts: Vec<HotLayout>,
   file_name: &str,
   project_dir: &str,
+  workspace_dir: &str,
+  target_dir: &str,
 ) {
   #[cfg(debug_assertions)]
-  HotLib::get_instance_mut().on_boot(is_hot_project, fns, layouts, file_name, project_dir);
+  HotLib::get_instance_mut().on_boot(
+    is_hot_project,
+    fns,
+    layouts,
+    file_name,
+    project_dir,
+    workspace_dir,
+    target_dir,
+  );
 }
 
 /// Returns the shared event registry, used to register lifecycle callbacks.

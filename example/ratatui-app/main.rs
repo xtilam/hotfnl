@@ -6,7 +6,6 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use hotfnl::{hot_impl, hot_main, hot_method};
 use ratatui::Frame;
 use ratatui::widgets::{Block, Paragraph};
-mod macro_utils;
 mod tui;
 
 #[hot_main]

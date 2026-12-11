@@ -3,6 +3,7 @@ pub use inventory;
 
 #[cfg(debug_assertions)]
 mod hotreload;
+
 #[cfg(debug_assertions)]
 pub use hotreload::*;
 mod macros;
@@ -33,7 +34,7 @@ macro_rules! match_hot {
 #[macro_export]
 macro_rules! match_hot {
   ({$($hot:tt)*}$(,{$($prod:tt)*})?) => {
-    $($prod)*
+    $($($prod)*)?
   };
 }
 

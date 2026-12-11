@@ -1,17 +1,17 @@
-use crossbeam_channel::unbounded;
 use notify::{Event, RecursiveMode, Watcher};
+use smol::channel::unbounded;
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// Watches a set of filesystem paths and fans out change events to multiple channels.
 pub struct FileWatcher {
   pub files: BTreeMap<PathBuf, bool>,
   watcher: Option<notify::RecommendedWatcher>,
-  list_tx: Vec<crossbeam_channel::Sender<notify::Event>>,
+  list_tx: Vec<smol::channel::Sender<notify::Event>>,
 }
 
 type Channel = (
-  crossbeam_channel::Sender<notify::Event>,
-  crossbeam_channel::Receiver<notify::Event>,
+  smol::channel::Sender<notify::Event>,
+  smol::channel::Receiver<notify::Event>,
 );
 
 impl FileWatcher {
@@ -43,7 +43,8 @@ impl FileWatcher {
       let list_tx = self.list_tx.clone();
       move |res: notify::Result<Event>| match res {
         Ok(event) => list_tx.iter().for_each(|sender| {
-          sender.send(event.clone()).ok();
+          // Unbounded channel: never blocks the notify thread.
+          sender.try_send(event.clone()).ok();
         }),
         Err(e) => eprintln!("watch error: {:?}", e),
       }

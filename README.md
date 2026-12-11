@@ -88,15 +88,18 @@ prod = ["hotfnl/prod"]
 
 On first launch, `#[hot_main]` checks the `HOT_PROJECT_DIR` environment variable. If it's
 set, the binary was built by the generated hot project and scaffolding is skipped. If not,
-`hotfnl::run!()` scaffolds a "hot project" into `target/hotfnl/<bin-name>/`:
+`hotfnl::run!()` scaffolds a "hot project" into `<cargo-target-dir>/hotfnl/<bin-name>/`:
 
+- The Cargo workspace root and target directory are resolved by the proc macro from the
+  actual build invocation, so custom `build.target-dir` values in `.cargo/config.toml`,
+  `CARGO_TARGET_DIR`, and `--target-dir` are supported.
 - The project source is cloned and its `Cargo.toml` rewritten with absolute dependency
   paths, added `[lib] crate-type=["cdylib"]`, and two extra `[[bin]]` entries.
 - `Cargo.lock` is **copied** (not symlinked) into the hot project. This avoids a build lock
   when `cargo build` runs while the main binary is also being managed, and lets the hot
-  project share the main binary's `target` directory instead of inflating it.
-- A `project_data.toml` is written under `target/<profile>/hotfnl/<bin-name>/` as the hand-off
-  for the wrapper.
+  project share the main binary's target directory instead of inflating it.
+- A `project_data.toml` is written under `<cargo-target-dir>/<profile>/hotfnl/<bin-name>/`
+  as the hand-off for the wrapper.
 
 Three build targets are produced:
 

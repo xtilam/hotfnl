@@ -1,15 +1,30 @@
 use anyhow::Result;
 use crossterm::event::KeyEvent;
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
-
-use crate::macro_utils::bselect;
+use std::sync::mpsc;
 
 pub enum TuiAppAction {
   ReRender,
   Quit,
 }
 
-pub type AppTx = crossbeam_channel::Sender<TuiAppAction>;
+/// Every wake-up source of the render loop.
+pub enum AppEvent {
+  Action(TuiAppAction),
+  Key(KeyEvent),
+}
+
+/// Sending half handed to components. Wraps a raw [`mpsc::Sender`] so callers keep the
+/// `tx.send(action)` API while the channel only carries [`AppEvent`].
+#[derive(Clone)]
+pub struct AppTx(mpsc::Sender<AppEvent>);
+
+impl AppTx {
+  pub fn send(&self, action: TuiAppAction) -> Result<(), mpsc::SendError<AppEvent>> {
+    self.0.send(AppEvent::Action(action))
+  }
+}
+
 pub struct Tui {
   pub tui: Terminal<CrosstermBackend<std::io::Stdout>>,
 }
@@ -21,7 +36,7 @@ impl Tui {
   }
   pub fn run_tui(&mut self, mut app: impl RComponent) -> Result<()> {
     use TuiAppAction::*;
-    let (tx, rx_render) = crossbeam_channel::unbounded::<TuiAppAction>();
+    let (tx, rx) = mpsc::channel::<AppEvent>();
 
     // hotfnl::use_local_event!(|e| e.on_patch_success({
     //   let tx = tx.clone();
@@ -29,36 +44,28 @@ impl Tui {
     //     tx.send(ReRender).ok();
     //   }
     // }));
-    let (tx_term, rx_term) = crossbeam_channel::unbounded();
-    tx.send(ReRender).ok();
-    std::thread::spawn({
-      let tx = tx_term.clone();
-      move || -> Result<()> {
-        loop {
-          if let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() {
-            tx.send(key)?;
-          }
+    let tx_term = tx.clone();
+    std::thread::spawn(move || -> Result<()> {
+      loop {
+        if let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() {
+          tx_term.send(AppEvent::Key(key))?;
         }
       }
     });
-    loop {
-      bselect!(
-        [recv(rx_render), |action| {
-          let action = action?;
-          match action {
-            ReRender => {
-              self.tui.draw(|frame| {
-                app.render(frame);
-              })?;
-            }
-            Quit => break,
-          };
-        }],
-        [recv(rx_term), |key| {
-          let key = key?;
+    let tx = AppTx(tx);
+    tx.send(ReRender).ok();
+    while let Ok(event) = rx.recv() {
+      match event {
+        AppEvent::Action(Quit) => break,
+        AppEvent::Action(ReRender) => {
+          self.tui.draw(|frame| {
+            app.render(frame);
+          })?;
+        }
+        AppEvent::Key(key) => {
           app.key_handler(&key, &tx);
-        }]
-      );
+        }
+      }
     }
     Ok(())
   }

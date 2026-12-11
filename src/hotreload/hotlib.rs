@@ -2,10 +2,8 @@
 //! loop that drives reloads.
 
 use postcard::from_bytes;
-use std::io::Error;
 use std::{
   collections::BTreeMap,
-  os::unix::net::UnixDatagram,
   panic,
   path::PathBuf,
   sync::{Arc, LazyLock, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -14,12 +12,13 @@ use std::{
 use crate::{
   HotLibEvent,
   hotreload::{
-    files,
+    event, files,
     hotfn::{HotFn, HotLayout},
     hotproject::{
       HotProject,
       HotProjectState::{self},
     },
+    runtime,
   },
 };
 
@@ -65,8 +64,6 @@ pub struct HotLib {
   pub layout_dict: BTreeMap<String, u64>,
   /// The original function pointers captured at boot, used as a baseline for patching.
   pub backup_functions: Vec<fn()>,
-  /// Channel used to send actions to the background watch loop.
-  pub tx: crossbeam_channel::Sender<HotLibAction>,
   /// The shared event registry for lifecycle callbacks.
   pub event: Arc<RwLock<HotLibEvent>>,
   /// Whether the app is already running as a hot project (as opposed to a fresh build).
@@ -75,15 +72,6 @@ pub struct HotLib {
   /// recursively.
   pub watch_src: BTreeMap<PathBuf, bool>,
   is_configured: bool,
-}
-
-/// Actions that can be sent to the hot-reload watch loop.
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub enum HotLibAction {
-  /// Reload the dynamic library and patch function pointers.
-  ReloadLib,
-  /// A watched source file was modified, triggering `on_source_changed` callbacks.
-  SourceChange,
 }
 
 /// Errors that can occur while loading and applying a patched library.
@@ -117,7 +105,6 @@ impl Default for HotLib {
       is_hot_project: false,
       project: HotProject::default(),
       lib: RwLock::new(AutoLib::new()),
-      tx: crossbeam_channel::unbounded().0,
       functions_dict: BTreeMap::new(),
       layout_dict: BTreeMap::new(),
       functions: Arc::new(RwLock::new(Vec::new())),
@@ -161,14 +148,19 @@ impl HotLib {
     list_layout: Vec<HotLayout>,
     src_file: &str,
     manifest_dir: &str,
+    workspace_dir: &str,
+    target_dir: &str,
   ) {
     if self.is_configured {
       panic!("HotLib is already configured");
     }
     self.is_hot_project = is_hot_project;
-    self
-      .project
-      .config(manifest_dir.to_string(), src_file.to_string());
+    self.project.config(
+      manifest_dir.to_string(),
+      src_file.to_string(),
+      workspace_dir.to_string(),
+      target_dir.to_string(),
+    );
     self.is_configured = true;
 
     let mut dict = BTreeMap::new();
@@ -198,12 +190,6 @@ impl HotLib {
   /// Builds the unique key (`file:name`) used to identify a hot function.
   pub fn to_key(fn_name: impl Into<String>, file_name: impl Into<String>) -> String {
     format!("{}:{}", file_name.into(), fn_name.into())
-  }
-
-  /// Sends an action to the background watch loop.
-  pub fn trigger(&self, action: HotLibAction) -> Result<(), Error> {
-    self.tx.send(action).map_err(Error::other)?;
-    Ok(())
   }
 
   /// Loads a dynamic library at `lib_path` and resolves its updated function table.
@@ -284,56 +270,55 @@ impl HotLib {
     None
   }
 
-  /// Spawns the background watch loop.
+  /// Spawns the background watch loop on the hot-reload executor.
   pub fn run_watch_lib(&mut self) {
-    let (tx, _) = crossbeam_channel::unbounded();
     let fifo_path = files::data::project_sock_path(&self.project);
-    self.tx = tx.clone();
-    std::thread::spawn(move || {
+    runtime::spawn(async move {
       use HotLibEvents::{self as HLE};
       std::fs::remove_file(&fifo_path).ok();
-      let fd = UnixDatagram::bind(fifo_path).expect("Failed to bind to socket");
+      let fd = smol::net::unix::UnixDatagram::bind(&fifo_path).expect("Failed to bind to socket");
       let evt = Self::get_instance().event.clone();
       loop {
         let mut buf = [0u8; size_of::<HotProjectState>()];
-        if let Ok(_) = fd.recv(&mut buf)
-          && let Ok(state) = from_bytes::<HotProjectState>(&buf)
-        {
-          match state {
-            HotProjectState::SourceChanged => {
-              let e = evt.read().unwrap();
-              e.trigger(HLE::SourceChanged);
-            }
-            HotProjectState::Rebuilding => {
-              let e = evt.read().unwrap();
-              e.trigger(HLE::StartRebuild);
-            }
-            HotProjectState::BuildSuccess(version) => {
-              let lib_path = files::lib::lib_version_path(&Self::get_instance().project, version);
-              let e = evt.read().unwrap();
-              match Self::get_instance().get_lib(lib_path) {
-                Ok((lib, list_fn)) => {
-                  e.trigger(HLE::CleanUp);
-                  if Self::get_instance().apply_lib(lib, list_fn).is_some() {
-                    std::process::exit(0);
-                  }
-                  e.trigger(HLE::PatchSuccess);
+        let Ok(_) = fd.recv_from(&mut buf).await else {
+          continue;
+        };
+        let Ok(state) = from_bytes::<HotProjectState>(&buf) else {
+          continue;
+        };
+        match state {
+          HotProjectState::SourceChanged => {
+            event::trigger(&evt, HLE::SourceChanged);
+          }
+          HotProjectState::Rebuilding => {
+            event::trigger(&evt, HLE::StartRebuild);
+          }
+          HotProjectState::BuildSuccess(version) => {
+            let lib_path = {
+              let lib = Self::get_instance();
+              files::lib::lib_version_path(&lib.project, version)
+            };
+            match Self::get_instance().get_lib(lib_path) {
+              Ok((lib, list_fn)) => {
+                event::trigger(&evt, HLE::CleanUp);
+                if Self::get_instance().apply_lib(lib, list_fn).is_some() {
+                  std::process::exit(0);
                 }
-                Err(err) => match err {
-                  PatchErr::FailedLoadLib | PatchErr::NoFnGetFunctions | PatchErr::OtherError => {
-                    e.trigger(HLE::PatchError);
-                  }
-                  PatchErr::ToManyChange | PatchErr::FailedCleanLib => {
-                    std::process::exit(0);
-                  }
-                },
-              };
-            }
-            HotProjectState::BuildFailed => {
-              let e = evt.read().unwrap();
-              e.trigger(HLE::BuildFailed);
-            }
-          };
+                event::trigger(&evt, HLE::PatchSuccess);
+              }
+              Err(err) => match err {
+                PatchErr::FailedLoadLib | PatchErr::NoFnGetFunctions | PatchErr::OtherError => {
+                  event::trigger(&evt, HLE::PatchError);
+                }
+                PatchErr::ToManyChange | PatchErr::FailedCleanLib => {
+                  std::process::exit(0);
+                }
+              },
+            };
+          }
+          HotProjectState::BuildFailed => {
+            event::trigger(&evt, HLE::BuildFailed);
+          }
         }
       }
     });

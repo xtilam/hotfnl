@@ -5,7 +5,6 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
-crossbeam-channel.workspace = true
 crossterm.workspace = true
 hotfnl = { version = "0.3.0", path = "../.." }
 ratatui = "0.30.2"

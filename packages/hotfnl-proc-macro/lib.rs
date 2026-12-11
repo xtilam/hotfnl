@@ -44,6 +44,54 @@ macro_rules! token_unwrap {
 
 const IS_DEV: bool = cfg!(debug_assertions);
 
+/// Resolves the Cargo target directory from the current `rustc` invocation.
+///
+/// Cargo passes `--out-dir <target>/<profile>/...` to `rustc`. The nearest ancestor
+/// carrying Cargo's `.rustc_info.json` marker (falling back to `CACHEDIR.TAG`) is the
+/// effective target directory. This respects `build.target-dir` from
+/// `.cargo/config.toml`, `CARGO_TARGET_DIR`, `--target-dir`, and `--target`.
+#[cfg(debug_assertions)]
+fn cargo_target_dir() -> Option<std::path::PathBuf> {
+  let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+  let out_dir = args
+    .iter()
+    .find_map(|arg| {
+      arg
+        .to_str()
+        .and_then(|arg| arg.strip_prefix("--out-dir="))
+        .map(std::path::PathBuf::from)
+    })
+    .or_else(|| {
+      args
+        .iter()
+        .position(|arg| arg.as_os_str() == std::ffi::OsStr::new("--out-dir"))
+        .and_then(|idx| args.get(idx + 1))
+        .map(std::path::PathBuf::from)
+    })?;
+  out_dir
+    .ancestors()
+    .find(|dir| dir.join(".rustc_info.json").is_file())
+    .or_else(|| {
+      out_dir
+        .ancestors()
+        .find(|dir| dir.join("CACHEDIR.TAG").is_file())
+    })
+    .map(|dir| dir.to_path_buf())
+}
+
+/// Resolves the Cargo workspace root from the directory Cargo runs `rustc` in.
+///
+/// Cargo invokes `rustc` from the workspace root for targets inside the workspace. When
+/// that is not the case (for example a target source outside the workspace), fall back
+/// to the crate's manifest directory.
+#[cfg(debug_assertions)]
+fn cargo_workspace_dir(manifest_dir: &std::path::Path) -> std::path::PathBuf {
+  std::env::current_dir()
+    .ok()
+    .filter(|cwd| cwd.join("Cargo.toml").is_file() && manifest_dir.starts_with(cwd))
+    .unwrap_or_else(|| manifest_dir.to_path_buf())
+}
+
 /// Wraps `main` to bootstrap the hot-reload system.
 ///
 /// Collects all `#[hot_fn]`-annotated functions, boots the engine, and runs the original
@@ -57,9 +105,17 @@ pub fn hot_main(_attr: TokenStream, item: TokenStream) -> TokenStream {
     use proc_macro::TokenStream;
     use quote::quote;
     use syn::{ItemFn, parse_macro_input};
-    let (is_hot_project, env) = std::env::var("HOT_PROJECT_DIR")
-      .map(|env| (true, quote! {#env}))
-      .unwrap_or((false, quote! {env!("CARGO_MANIFEST_DIR")}));
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+      .map(std::path::PathBuf::from)
+      .expect("#[hot_main] requires CARGO_MANIFEST_DIR to be set");
+    let workspace_dir = cargo_workspace_dir(&manifest_dir);
+    let target_dir = cargo_target_dir().unwrap_or_else(|| workspace_dir.join("target"));
+    let hot_project_dir = std::env::var_os("HOT_PROJECT_DIR").map(std::path::PathBuf::from);
+    let is_hot_project = hot_project_dir.is_some();
+    let project_dir = hot_project_dir.unwrap_or(manifest_dir);
+    let project_dir = project_dir.to_string_lossy().into_owned();
+    let workspace_dir = workspace_dir.to_string_lossy().into_owned();
+    let target_dir = target_dir.to_string_lossy().into_owned();
     let input = parse_macro_input!(item as ItemFn);
     let vis = &input.vis;
     let sig = &input.sig;
@@ -128,7 +184,15 @@ pub fn hot_main(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 hash: l.hash,
               })
               .collect();
-            hotfnl::boot(#is_hot_project, list_fn, list_layout, file!(), #env);
+            hotfnl::boot(
+              #is_hot_project,
+              list_fn,
+              list_layout,
+              file!(),
+              #project_dir,
+              #workspace_dir,
+              #target_dir,
+            );
           }
           #body
         }
