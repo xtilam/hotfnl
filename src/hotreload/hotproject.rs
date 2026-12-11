@@ -38,6 +38,8 @@ pub struct HotProject {
   pub is_workspace: bool,
   /// Custom arguments passed to the hot project build command.
   pub custom_args: Vec<String>,
+  /// re_export prefix
+  pub re_export: String,
 }
 
 /// Persisted state of the hot project, written to disk between runs.
@@ -285,11 +287,11 @@ impl HotProject {
       .unwrap()
       .as_str(),
     )?;
-
     write_file(
       &files::wrapper::src_path(self),
       &format!(
-        r#"fn main() {{ hotfnl::app({:?}); }}"#,
+        r#"fn main() {{ {}hotfnl::app({:?}); }}"#,
+        &self.re_export,
         files::data::project_data_path(self)
       ),
     )?;
@@ -412,5 +414,14 @@ impl HotProjectWatcherConfig {
   /// Watches `path` recursively for changes.
   pub fn recursive(&self, path: &str) -> &Self {
     self.add_watch(path, true)
+  }
+
+  pub fn re_export(&self, str: &str) -> &Self {
+    let mut str = str.to_string();
+    if !str.ends_with("::") {
+      str.push_str("::");
+    }
+    HotLib::get_instance_mut().project.re_export = str;
+    self
   }
 }
