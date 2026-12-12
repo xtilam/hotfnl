@@ -66,14 +66,19 @@ pub fn get_events() -> sync::Arc<sync::RwLock<HotLibEvent>> {
 
 /// Starts the hot-reload runtime: scaffolds the hot project on first run, builds it,
 /// and spawns the background watcher loop.
+///
+/// When `NO_HOT` is set, the hot-reload boot is skipped entirely and the process keeps
+/// running as a plain binary.
 pub fn run() -> Result<(), Error> {
   #[cfg(debug_assertions)]
   {
-    if !HotLib::get_instance().is_hot_project {
-      HotLib::get_instance().project.init_hot_project().unwrap();
-      hot_run().unwrap();
+    if std::env::var_os("NO_HOT").is_none() {
+      if !HotLib::get_instance().is_hot_project {
+        HotLib::get_instance().project.init_hot_project().unwrap();
+        hot_run().unwrap();
+      }
+      HotLib::get_instance_mut().run_watch_lib();
     }
-    HotLib::get_instance_mut().run_watch_lib();
   }
   Ok(())
 }

@@ -17,29 +17,13 @@ use postcard::to_allocvec;
 use smol::net::unix::UnixDatagram;
 use smol::process::{Child, Stdio};
 use std::io::Error;
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::ExitStatus;
 use std::time::Duration;
 
 /// Entry point of the generated wrapper binary.
-///
-/// With `NO_HOT` set in the environment the wrapper does not start the hot-reload loop:
-/// it runs the app binary exactly once and exits with that process's exit code.
 pub fn app(data_path: &str) {
   let server = HotProjectServer::new(data_path).unwrap();
-  if std::env::var_os("NO_HOT").is_some() {
-    std::process::exit(server.run_once().unwrap_or(1));
-  }
   server.run().unwrap();
-}
-
-/// Maps a finished child process to a portable shell-style exit code.
-fn exit_code(status: ExitStatus) -> i32 {
-  status
-    .code()
-    .or_else(|| status.signal().map(|signal| 128 + signal))
-    .unwrap_or(1)
 }
 
 pub struct HotProjectServer {
@@ -81,17 +65,6 @@ impl HotProjectServer {
     let ex = smol::Executor::new();
     ex.spawn(smol::process::driver()).detach();
     smol::block_on(ex.run(self.run_async()))
-  }
-  /// Runs the app binary once without starting the hot-reload loop and returns its exit
-  /// code (`NO_HOT` mode).
-  fn run_once(&self) -> Result<i32, Error> {
-    let mut command: std::process::Command = self.project.bin_target_command();
-    let status = command
-      .stdin(Stdio::inherit())
-      .stdout(Stdio::inherit())
-      .stderr(Stdio::inherit())
-      .status()?;
-    Ok(exit_code(status))
   }
   async fn run_async(&mut self) -> Result<(), Error> {
     // The watchers own the OS notification handles. They must stay alive for as long as
